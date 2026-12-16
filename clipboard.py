@@ -8,7 +8,9 @@
 #
 # This plugin enumerates window stations, tries the layouts observed from
 # Windows 7 through Windows 11 24H2/25H2, and keeps the layout whose handles
-# match tagCLIPDATA objects (pool tag "Uscb") in that session.
+# match tagCLIPDATA objects (pool tag "Uscb") in that session. 32-bit images
+# use 4-byte pointers and the Windows 7 through Windows 10 station layout.
+# Windows 11 has no 32-bit release.
 #
 # Keep this file directly in the --plugin-dirs folder. A windows\ subfolder
 # replaces Volatility's own windows package and breaks imports such as
@@ -28,24 +30,31 @@ vollog = logging.getLogger(__name__)
 CLIPDATA_TAGS = (b"Uscb", b"\xd5scb")
 MAX_FORMATS = 128
 MAX_CLIP_BYTES = 32 * 1024 * 1024
-# Small-pool blocks are BlockSize * 16 and stay under one page on x64.
-MIN_POOL_BLOCK = 0x30
+# Small-pool blocks stay under one page. x64 counts BlockSize in units of 16.
+# x86 Vista and later counts it in units of 8, in the low 9 bits at offset 2.
+MIN_POOL_BLOCK = 0x18
 MAX_POOL_BLOCK = 0xFF0
-POOL_HEADER_SIZE = 0x10
 
-# Offsets are relative to tagWINDOWSTATION. The tail itself is stable:
-# pClipBase, then cNumClipFormats at +8, iClipSerialNumber at +0xC,
-# iClipSequenceNumber at +0x10. What changes is where that tail sits and how
-# large each tagCLIP is.
-#   Windows 7 through Windows 10 x64: pClipBase at 0x58, tagCLIP is 0x18
-#   Windows 11 24H2/25H2 (win32kfull 10.0.26100): pClipBase at 0x80, tagCLIP is 0x20
-KNOWN_LAYOUTS = (
+# Offsets are relative to tagWINDOWSTATION.
+# x64 tail: pClipBase, count at +8, serial at +0xC, sequence at +0x10.
+#   Windows 7 through Windows 10: pClipBase at 0x58, tagCLIP is 0x18
+#   Windows 11 24H2/25H2: pClipBase at 0x80, tagCLIP is 0x20
+# x86 tail is packed because pointers are 4 bytes:
+#   pClipBase at 0x2C, count at +4, serial at +8, sequence at +0xC, tagCLIP is 0xC.
+# Windows 11 has no 32-bit release.
+KNOWN_LAYOUTS_X64 = (
     # name, pClipBase, cNumClipFormats, iClipSerialNumber, iClipSequenceNumber, tagCLIP size
     ("win7-win10", 0x58, 0x60, 0x64, 0x68, 0x18),
     ("win11-26100", 0x80, 0x88, 0x8C, 0x90, 0x20),
     ("win7-win10-wide", 0x58, 0x60, 0x64, 0x68, 0x20),
     ("win11-narrow", 0x80, 0x88, 0x8C, 0x90, 0x18),
 )
+KNOWN_LAYOUTS_X86 = (
+    ("win7-win10-x86", 0x2C, 0x30, 0x34, 0x38, 0x0C),
+    ("win7-win10-x86-wide", 0x2C, 0x30, 0x34, 0x38, 0x10),
+)
+# Window stations are executive objects. The pool tag is "Wind".
+WIND_TAGS = (b"Wind", b"\xd7ind")
 
 FORMAT_NAMES = {
     1: "CF_TEXT",
@@ -123,15 +132,66 @@ class ClipData:
     offset: int
     handle: int
     size: int
+    # x64 tagCLIPDATA stores cbData at 0x10 and the bytes at 0x14.
+    # x86 stores cbData at 0x08 and the bytes at 0x0C.
+    data_offset: int = 0x14
 
 
-def _known_layouts() -> List[StationLayout]:
-    return [StationLayout(*item) for item in KNOWN_LAYOUTS]
+@dataclass(frozen=True)
+class Arch:
+    """Pointer width and pool rules for one Windows image."""
+
+    name: str
+    pointer_size: int
+    pool_header_size: int
+    pool_align: int
+    layouts: Tuple[Tuple[str, int, int, int, int, int], ...]
+    probe_start: int
+    probe_end: int
+    entry_sizes: Tuple[int, ...]
+    preferred: Tuple[Tuple[int, int], ...]
+    data_header_size: int
+
+    def known_layouts(self) -> List[StationLayout]:
+        return [StationLayout(*item) for item in self.layouts]
+
+
+X64 = Arch(
+    "x64",
+    8,
+    0x10,
+    0x10,
+    KNOWN_LAYOUTS_X64,
+    0x58,
+    0x100,
+    (0x18, 0x20, 0x28),
+    ((0x58, 0x18), (0x80, 0x20)),
+    0x14,
+)
+X86 = Arch(
+    "x86",
+    4,
+    0x08,
+    0x08,
+    KNOWN_LAYOUTS_X86,
+    0x2C,
+    0x70,
+    (0x0C, 0x10),
+    ((0x2C, 0x0C),),
+    0x0C,
+)
+
+
+def is_kernel_pointer(value: int, arch: Arch = X64) -> bool:
+    """True for an aligned kernel address of this image's pointer width."""
+    if arch.pointer_size == 8:
+        return 0xFFFF800000000000 <= value <= 0xFFFFFFFFFFFFFFFF and (value & 0x7) == 0
+    return 0x80000000 <= value <= 0xFFFFFFFF and (value & 0x3) == 0
 
 
 def is_canonical_address(value: int) -> bool:
     """True for an 8-byte-aligned x64 kernel pointer."""
-    return 0xFFFF800000000000 <= value <= 0xFFFFFFFFFFFFFFFF and (value & 0x7) == 0
+    return is_kernel_pointer(value, X64)
 
 
 def is_valid_format(fmt: int) -> bool:
@@ -178,10 +238,30 @@ def _counter(value: Optional[int]) -> Optional[int]:
     return value
 
 
+def _read_pointer(read: Reader, address: int, arch: Arch) -> Optional[int]:
+    if arch.pointer_size == 8:
+        return _read_u64(read, address)
+    return _read_u32(read, address)
+
+
+def _parse_clip_entry(chunk: bytes, arch: Arch) -> Optional[ClipFormat]:
+    if arch.pointer_size == 8:
+        if len(chunk) < 0x14:
+            return None
+        fmt, handle, global_handle = struct.unpack_from("<I 4x Q I", chunk)
+    else:
+        if len(chunk) < 0x0C:
+            return None
+        fmt, handle, global_handle = struct.unpack_from("<III", chunk)
+    if not is_valid_format(fmt) or not _handle_plausible(handle, arch):
+        return None
+    return ClipFormat(fmt, handle, global_handle)
+
+
 def _parse_layout(
-    read: Reader, station: int, layout: StationLayout
+    read: Reader, station: int, layout: StationLayout, arch: Arch = X64
 ) -> Optional[ClipArray]:
-    base = _read_u64(read, station + layout.clip_base)
+    base = _read_pointer(read, station + layout.clip_base, arch)
     count = _read_u32(read, station + layout.clip_count)
     if base is None or count is None or count > MAX_FORMATS:
         return None
@@ -201,11 +281,11 @@ def _parse_layout(
         # Probed offsets are only trusted when they describe real formats.
         if layout.name.startswith("probe"):
             return None
-        if base not in (0,) and not is_canonical_address(base):
+        if base not in (0,) and not is_kernel_pointer(base, arch):
             return None
         return ClipArray(layout, base, 0, serial, sequence, ())
 
-    if not is_canonical_address(base):
+    if not is_kernel_pointer(base, arch):
         return None
 
     raw = read(base, count * layout.entry_size)
@@ -215,28 +295,23 @@ def _parse_layout(
     formats: List[ClipFormat] = []
     for index in range(count):
         start = index * layout.entry_size
-        chunk = raw[start : start + layout.entry_size]
-        if len(chunk) < 0x14:
+        entry = _parse_clip_entry(raw[start : start + layout.entry_size], arch)
+        if entry is None:
             return None
-        fmt, handle, global_handle = struct.unpack_from("<I 4x Q I", chunk)
-        if not is_valid_format(fmt):
-            return None
-        if not _handle_plausible(handle):
-            return None
-        formats.append(ClipFormat(fmt, handle, global_handle))
+        formats.append(entry)
     return ClipArray(layout, base, count, serial, sequence, tuple(formats))
 
 
-def _handle_plausible(handle: int) -> bool:
+def _handle_plausible(handle: int, arch: Arch = X64) -> bool:
     if handle in (0, 1, 2):
         return True
-    if is_canonical_address(handle):
+    if is_kernel_pointer(handle, arch):
         return True
     # USER handles are a 16-bit index plus a 16-bit uniqueness count.
     return 0 < handle <= 0xFFFFFFFF and (handle & 0xFFFF) != 0
 
 
-def _layout_score(array: ClipArray, handles: Set[int]) -> Optional[int]:
+def _layout_score(array: ClipArray, handles: Set[int], arch: Arch = X64) -> Optional[int]:
     matches = 0
     for entry in array.formats:
         if entry.handle in handles or (entry.handle & 0xFFFFFFFF) in handles:
@@ -252,11 +327,8 @@ def _layout_score(array: ClipArray, handles: Set[int]) -> Optional[int]:
     if not probed:
         score += 50
     score += sum(5 for entry in array.formats if entry.fmt in TEXT_FORMATS)
-    # Count == 1 cannot tell a 0x18 entry from a 0x20 entry. Prefer the size
-    # that belongs with each known base.
-    if array.layout.clip_base == 0x58 and array.layout.entry_size == 0x18:
-        score += 2
-    if array.layout.clip_base == 0x80 and array.layout.entry_size == 0x20:
+    # Count == 1 cannot tell two entry sizes apart. Prefer the historical size.
+    if (array.layout.clip_base, array.layout.entry_size) in arch.preferred:
         score += 2
     if array.count == 0 and array.address == 0:
         score += 10
@@ -276,6 +348,7 @@ def choose_layout(
     station: int,
     handles: Set[int],
     extra_layouts: Iterable[StationLayout] = (),
+    arch: Arch = X64,
 ) -> Optional[ClipArray]:
     """Pick the clipboard layout that agrees with the Uscb objects in this session.
 
@@ -283,17 +356,21 @@ def choose_layout(
     for the station's session. An empty set still allows a layout whose formats
     all validate, which covers a clipboard whose data pages are not resident.
     """
-    layouts: List[StationLayout] = list(_known_layouts())
+    layouts: List[StationLayout] = list(arch.known_layouts())
     layouts.extend(extra_layouts)
-    for base in range(0x58, 0x100, 8):
-        for entry_size in (0x18, 0x20, 0x28):
+    if arch.pointer_size == 8:
+        count_delta, serial_delta, sequence_delta = 8, 0xC, 0x10
+    else:
+        count_delta, serial_delta, sequence_delta = 4, 8, 0xC
+    for base in range(arch.probe_start, arch.probe_end, arch.pointer_size):
+        for entry_size in arch.entry_sizes:
             layouts.append(
                 StationLayout(
                     f"probe-{base:#x}-{entry_size:#x}",
                     base,
-                    base + 8,
-                    base + 0xC,
-                    base + 0x10,
+                    base + count_delta,
+                    base + serial_delta,
+                    base + sequence_delta,
                     entry_size,
                 )
             )
@@ -301,10 +378,10 @@ def choose_layout(
     best: Optional[ClipArray] = None
     best_score = -10**9
     for layout in layouts:
-        parsed = _parse_layout(read, station, layout)
+        parsed = _parse_layout(read, station, layout, arch)
         if parsed is None:
             continue
-        score = _layout_score(parsed, handles)
+        score = _layout_score(parsed, handles, arch)
         if score is None or score < best_score:
             continue
         # Strict greater-than keeps the earlier, more specific layout on a tie.
@@ -317,11 +394,16 @@ def choose_layout(
     return best
 
 
-def _parse_clipdata_prefix(blob: bytes) -> Optional[Tuple[int, int]]:
+def _parse_clipdata_prefix(blob: bytes, arch: Arch = X64) -> Optional[Tuple[int, int]]:
     """Return (handle, cbData) from the start of a tagCLIPDATA."""
-    if len(blob) < 0x14:
-        return None
-    handle, lock, size = struct.unpack_from("<Q I 4x I", blob)
+    if arch.pointer_size == 8:
+        if len(blob) < 0x14:
+            return None
+        handle, lock, size = struct.unpack_from("<Q I 4x I", blob)
+    else:
+        if len(blob) < 0x0C:
+            return None
+        handle, lock, size = struct.unpack_from("<III", blob)
     if lock > 0x10000:
         return None
     if handle > 0xFFFFFFFF or (handle & 0xFFFF) == 0:
@@ -331,53 +413,101 @@ def _parse_clipdata_prefix(blob: bytes) -> Optional[Tuple[int, int]]:
     return int(handle), int(size)
 
 
-def parse_pool_clipdata(header: int, block: bytes) -> Optional[ClipData]:
+def pool_block_size(prefix: bytes, arch: Arch = X64) -> Optional[int]:
+    """Byte size of a small-pool allocation, including its header."""
+    if len(prefix) < 8:
+        return None
+    if arch.pointer_size == 8:
+        units = prefix[2]
+        size = units * 0x10
+    else:
+        units = struct.unpack_from("<H", prefix, 2)[0] & 0x1FF
+        size = units * 8
+    if not MIN_POOL_BLOCK <= size <= MAX_POOL_BLOCK:
+        return None
+    return size
+
+
+def parse_pool_clipdata(header: int, block: bytes, arch: Arch = X64) -> Optional[ClipData]:
     """Find tagCLIPDATA inside one small-pool allocation.
 
-    The object usually starts at header+0x10. Quota allocations insert a
-    process pointer first, so header+0x18 and header+0x20 are checked too.
+    The object usually starts just after the pool header. Quota allocations
+    insert a process pointer first, so the following slots are checked too.
     The object has to fill the block, otherwise the tag hit is payload that
     happens to contain the bytes "Uscb".
     """
     if len(block) < MIN_POOL_BLOCK or block[4:8] not in CLIPDATA_TAGS:
         return None
-    block_size = block[2] * 0x10
-    if not MIN_POOL_BLOCK <= block_size <= MAX_POOL_BLOCK:
+    block_size = pool_block_size(block, arch)
+    if block_size is None:
         return None
     limit = min(len(block), block_size)
+    header_size = arch.data_header_size
+    starts = (
+        (arch.pool_header_size, arch.pool_header_size + 8, arch.pool_header_size + 0x10)
+        if arch.pointer_size == 8
+        else (arch.pool_header_size, arch.pool_header_size + 4, arch.pool_header_size + 8)
+    )
 
     best: Optional[ClipData] = None
     best_slack: Optional[int] = None
-    for start in (POOL_HEADER_SIZE, POOL_HEADER_SIZE + 8, POOL_HEADER_SIZE + 0x10):
-        if start + 0x14 > limit:
+    for start in starts:
+        if start + header_size > limit:
             continue
-        parsed = _parse_clipdata_prefix(block[start : start + 0x14])
+        parsed = _parse_clipdata_prefix(block[start : start + header_size], arch)
         if parsed is None:
             continue
         handle, size = parsed
-        end = start + 0x14 + size
+        end = start + header_size + size
         if end > limit:
             continue
         slack = limit - end
         if slack > 0x20:
             continue
         if best is None or best_slack is None or slack < best_slack:
-            best = ClipData(header + start, handle, size)
+            best = ClipData(header + start, handle, size, header_size)
             best_slack = slack
     return best
 
 
 def parse_object_clipdata(
-    address: int, blob: bytes, allocation_size: Optional[int]
+    address: int,
+    blob: bytes,
+    allocation_size: Optional[int],
+    arch: Arch = X64,
 ) -> Optional[ClipData]:
     """Parse a big-pool allocation, which has no pool header in front of the object."""
-    parsed = _parse_clipdata_prefix(blob)
+    parsed = _parse_clipdata_prefix(blob, arch)
     if parsed is None:
         return None
     handle, size = parsed
-    if allocation_size is not None and 0x14 + size > allocation_size:
+    if allocation_size is not None and arch.data_header_size + size > allocation_size:
         return None
-    return ClipData(address, handle, size)
+    return ClipData(address, handle, size, arch.data_header_size)
+
+
+def find_x86_station_body(block: bytes, header: int) -> Optional[Tuple[int, int]]:
+    """Find a tagWINDOWSTATION body inside a 32-bit "Wind" pool allocation.
+
+    The body is not at a fixed distance from the pool header: an object header
+    and a name block sit in between, and those sizes changed across Windows 7
+    through Windows 10. The first three fields did not. A match needs a
+    session id, a kernel pointer to the desktop list, and a sane clipboard count.
+    """
+    limit = min(len(block), 0x90)
+    for body in range(0x18, max(0x18, limit - 0x44), 4):
+        session, nxt, desk = struct.unpack_from("<III", block, body)
+        if session > 64 or (nxt and not is_kernel_pointer(nxt, X86)):
+            continue
+        if not is_kernel_pointer(desk, X86):
+            continue
+        clip, count = struct.unpack_from("<II", block, body + 0x2C)
+        if count > MAX_FORMATS:
+            continue
+        if clip and not is_kernel_pointer(clip, X86):
+            continue
+        return header + body, int(session)
+    return None
 
 
 def _mostly_printable(text: str) -> bool:
@@ -505,7 +635,7 @@ def symbol_layouts(
 
 
 try:
-    from volatility3.framework import exceptions, interfaces, renderers
+    from volatility3.framework import exceptions, interfaces, renderers, symbols
     from volatility3.framework.configuration import requirements
     from volatility3.framework.layers import scanners
     from volatility3.framework.renderers import format_hints
@@ -522,7 +652,7 @@ if _HAS_VOLATILITY:
         """Recovers clipboard contents from Windows window stations."""
 
         _required_framework_version = (2, 26, 0)
-        _version = (1, 0, 0)
+        _version = (1, 1, 0)
 
         @classmethod
         def get_requirements(cls) -> List[interfaces.configuration.RequirementInterface]:
@@ -530,7 +660,7 @@ if _HAS_VOLATILITY:
                 requirements.ModuleRequirement(
                     name="kernel",
                     description="Windows kernel",
-                    architectures=["Intel64"],
+                    architectures=["Intel32", "Intel64"],
                 ),
                 requirements.VersionRequirement(
                     name="windowstations",
@@ -614,11 +744,18 @@ if _HAS_VOLATILITY:
                 vollog.debug("Session layers are not available", exc_info=True)
                 return {}
 
+        def _image_arch(self, kernel_module_name: str) -> Arch:
+            kernel = self.context.modules[kernel_module_name]
+            if symbols.symbol_table_is_64bit(self.context, kernel.symbol_table_name):
+                return X64
+            return X86
+
         def _scan_layer(
             self,
             layer_name: str,
             session_id: Optional[int],
             found: Dict[Tuple[int, int, int], Tuple[Optional[int], str, ClipData]],
+            arch: Arch,
         ) -> None:
             layer = self.context.layers[layer_name]
             read = self._reader(layer)
@@ -628,21 +765,19 @@ if _HAS_VOLATILITY:
                 scanners.BytesScanner(b"scb"),
                 progress_callback=self._progress_callback,
             ):
-                tag_at = hit - 1
-                header = tag_at - 4
-                if header < 0 or header & 0xF:
+                header = hit - 5
+                if header < 0 or header & (arch.pool_align - 1):
                     continue
                 prefix = read(header, 8)
                 if prefix is None or prefix[4:8] not in CLIPDATA_TAGS:
                     continue
-                block_units = prefix[2]
-                block_size = block_units * 0x10
-                if not MIN_POOL_BLOCK <= block_size <= MAX_POOL_BLOCK:
+                block_size = pool_block_size(prefix, arch)
+                if block_size is None:
                     continue
                 block = read(header, block_size)
                 if block is None:
                     continue
-                clipdata = parse_pool_clipdata(header, block)
+                clipdata = parse_pool_clipdata(header, block, arch)
                 if clipdata is None:
                     continue
                 self._keep(found, session_id, layer_name, clipdata)
@@ -666,6 +801,7 @@ if _HAS_VOLATILITY:
             kernel_module_name: str,
             session_layers: Dict[int, str],
             found: Dict[Tuple[int, int, int], Tuple[Optional[int], str, ClipData]],
+            arch: Arch,
         ) -> None:
             kernel = self.context.modules[kernel_module_name]
             layer_by_name = {name: sid for sid, name in session_layers.items()}
@@ -681,7 +817,7 @@ if _HAS_VOLATILITY:
                     if raw_key.to_bytes(4, "little") not in CLIPDATA_TAGS:
                         continue
                     address = int(big_pool.Va) & ~0x1
-                    if not is_canonical_address(address):
+                    if not is_kernel_pointer(address, arch):
                         continue
                     allocation = big_pool.get_number_of_bytes()
                     if isinstance(allocation, interfaces.renderers.BaseAbsentValue):
@@ -689,12 +825,14 @@ if _HAS_VOLATILITY:
                     else:
                         allocation_size = int(allocation)
                     located = self._read_from_layers(
-                        ordered, address, 0x14, allocation_size
+                        ordered, address, arch.data_header_size, allocation_size
                     )
                     if located is None:
                         continue
                     layer_name, blob = located
-                    clipdata = parse_object_clipdata(address, blob, allocation_size)
+                    clipdata = parse_object_clipdata(
+                        address, blob, allocation_size, arch
+                    )
                     if clipdata is None:
                         continue
                     self._keep(
@@ -750,7 +888,10 @@ if _HAS_VOLATILITY:
             )
 
         def _collect_clipdata(
-            self, kernel_module_name: str, session_layers: Dict[int, str]
+            self,
+            kernel_module_name: str,
+            session_layers: Dict[int, str],
+            arch: Arch,
         ) -> Dict[Tuple[int, int, int], Tuple[Optional[int], str, ClipData]]:
             found: Dict[Tuple[int, int, int], Tuple[Optional[int], str, ClipData]] = {}
             kernel_layer = self.context.modules[kernel_module_name].layer_name
@@ -759,10 +900,10 @@ if _HAS_VOLATILITY:
                 if layer_name in scanned:
                     continue
                 scanned.add(layer_name)
-                self._scan_layer(layer_name, int(session_id), found)
+                self._scan_layer(layer_name, int(session_id), found, arch)
             if kernel_layer not in scanned:
-                self._scan_layer(kernel_layer, None, found)
-            self._scan_big_pools(kernel_module_name, session_layers, found)
+                self._scan_layer(kernel_layer, None, found, arch)
+            self._scan_big_pools(kernel_module_name, session_layers, found, arch)
             return found
 
         def _handles_for_session(
@@ -826,7 +967,7 @@ if _HAS_VOLATILITY:
 
             layer = self.context.layers[layer_name]
             payload = self._read_payload(
-                layer, clipdata.offset + 0x14, clipdata.size
+                layer, clipdata.offset + clipdata.data_offset, clipdata.size
             )
             if len(payload) < clipdata.size:
                 vollog.debug(
@@ -851,47 +992,124 @@ if _HAS_VOLATILITY:
                 file_output,
             )
 
+        def _x86_station_name(self, read: Reader, body: int) -> str:
+            """Best-effort window station name from a nearby UTF-16 pointer."""
+            for delta in range(4, 0x40, 4):
+                pointer = _read_u32(read, body - delta)
+                if pointer is None or not is_kernel_pointer(pointer, X86):
+                    continue
+                raw = read(pointer, 64)
+                if not raw:
+                    continue
+                text = raw.decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
+                if (
+                    2 <= len(text) <= 32
+                    and text[0].isalpha()
+                    and all(char.isalnum() or char in "$_-" for char in text)
+                ):
+                    return text
+            return "WinSta"
+
+        def _x86_stations(
+            self, kernel_module_name: str, session_layers: Dict[int, str]
+        ) -> List[Tuple[str, int, str, int]]:
+            """Pool-scan 32-bit window stations. The GUI symbol tables are 64-bit only."""
+            kernel_layer = self.context.modules[kernel_module_name].layer_name
+            layers: List[Tuple[Optional[int], str]] = [
+                (int(session_id), layer_name)
+                for session_id, layer_name in session_layers.items()
+            ]
+            if kernel_layer not in {layer_name for _, layer_name in layers}:
+                layers.append((None, kernel_layer))
+
+            found: List[Tuple[str, int, str, int]] = []
+            seen = set()
+            for _fallback, layer_name in layers:
+                layer = self.context.layers[layer_name]
+                read = self._reader(layer)
+                for hit in layer.scan(
+                    self.context,
+                    scanners.BytesScanner(b"ind"),
+                    progress_callback=self._progress_callback,
+                ):
+                    header = hit - 5
+                    if header < 0 or header & (X86.pool_align - 1):
+                        continue
+                    prefix = read(header, 8)
+                    if prefix is None or prefix[4:8] not in WIND_TAGS:
+                        continue
+                    block_size = pool_block_size(prefix, X86)
+                    if block_size is None:
+                        continue
+                    block = read(header, block_size)
+                    if block is None:
+                        continue
+                    located = find_x86_station_body(block, header)
+                    if located is None:
+                        continue
+                    body, session_id = located
+                    if body in seen:
+                        continue
+                    seen.add(body)
+                    found.append(
+                        (layer_name, body, self._x86_station_name(read, body), session_id)
+                    )
+            return found
+
         def _generator(self):
             kernel_module_name = self.config["kernel"]
             limit = int(self.config.get("data-limit") or 0)
             session_layers = self._session_layers(kernel_module_name)
+            arch = self._image_arch(kernel_module_name)
 
-            stations = []
+            stations: List[Tuple[str, int, str, int]] = []
             symbol_layout: List[StationLayout] = []
-            for winsta, name, session_id in windowstations.WindowStations.scan_window_stations(
-                self.context, self.config_path, kernel_module_name
-            ):
-                stations.append((winsta, str(name), int(session_id)))
-                if not symbol_layout:
-                    symbol_layout = self._symbol_layouts(winsta)
-                layer_name = winsta.vol.layer_name
-                session_layers.setdefault(int(session_id), layer_name)
+            if arch.pointer_size == 8:
+                for (
+                    winsta,
+                    name,
+                    session_id,
+                ) in windowstations.WindowStations.scan_window_stations(
+                    self.context, self.config_path, kernel_module_name
+                ):
+                    stations.append(
+                        (winsta.vol.layer_name, int(winsta.vol.offset), str(name), int(session_id))
+                    )
+                    if not symbol_layout:
+                        symbol_layout = self._symbol_layouts(winsta)
+                    session_layers.setdefault(int(session_id), winsta.vol.layer_name)
+            else:
+                vollog.debug("Using 32-bit clipboard layouts")
+                stations.extend(self._x86_stations(kernel_module_name, session_layers))
+                for layer_name, _offset, _name, session_id in stations:
+                    session_layers.setdefault(session_id, layer_name)
 
             if not stations:
                 vollog.warning(
                     "No window stations were found, so the current clipboard cannot be located."
                 )
 
-            found = self._collect_clipdata(kernel_module_name, session_layers)
+            found = self._collect_clipdata(kernel_module_name, session_layers, arch)
             used: Set[Tuple[int, int, int]] = set()
             # pClipBase is sometimes allocated with the same pool tag as the data.
             clip_arrays: Set[int] = set()
             reported = False
 
-            for winsta, name, session_id in stations:
-                layer = self.context.layers[winsta.vol.layer_name]
+            for layer_name, station_offset, name, session_id in stations:
+                layer = self.context.layers[layer_name]
                 chosen = choose_layout(
                     self._reader(layer),
-                    int(winsta.vol.offset),
+                    station_offset,
                     self._handles_for_session(found, session_id),
                     symbol_layout,
+                    arch,
                 )
                 if chosen is None:
                     vollog.debug(
                         "Window station %s in session %s at %#x has no readable clipboard",
                         name,
                         session_id,
-                        winsta.vol.offset,
+                        station_offset,
                     )
                     continue
                 reported = True
@@ -930,7 +1148,7 @@ if _HAS_VOLATILITY:
                 for entry in chosen.formats:
                     matches = self._objects_for(entry, session_id, found)
                     handle_value: object = format_hints.Hex(entry.handle & 0xFFFFFFFF)
-                    if is_canonical_address(entry.handle):
+                    if is_kernel_pointer(entry.handle, arch):
                         handle_value = format_hints.Hex(entry.handle)
                     emitted = False
                     for _owner, layer_name, clipdata in matches:
