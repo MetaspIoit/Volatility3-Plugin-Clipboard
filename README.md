@@ -2,7 +2,7 @@
 
 Recovers the Windows clipboard from a memory image. Volatility 3 does not include this.
 
-Works on 64-bit Windows 7 through Windows 11. You need Volatility 3.2.26 or newer.
+Works on 32-bit and 64-bit Windows 7 through Windows 10, and on 64-bit Windows 11. You need Volatility 3.2.26 or newer.
 
 ## Setup
 
@@ -53,7 +53,6 @@ If you see `No window stations were found`, the live clipboard could not be loca
 
 ## Limits
 
-- 32-bit images are not supported.
 - Win+V clipboard history is not recovered.
 - Bitmap and other picture formats often show as `GDI handle` instead of the image itself.
 - Custom format names are shown as a number, such as `Registered (0xc010)`.
